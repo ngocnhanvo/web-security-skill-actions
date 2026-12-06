@@ -1,0 +1,130 @@
+name: Lighthouse benchmark
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'requests/lighthouse/*.json'
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Resolve request
+        id: req
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILE="$(git diff-tree --no-commit-id --name-only -r HEAD | grep '^requests/lighthouse/.*\.json$' | tail -1)"
+          test -n "$FILE"
+          URL="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["url"])' "$FILE")"
+          RUNS="$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("runs",10)))' "$FILE")"
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "runs=$RUNS" >> "$GITHUB_OUTPUT"
+
+      - name: Install Playwright and Lighthouse
+        run: |
+          npm init -y >/dev/null 2>&1
+          npm install --no-save playwright@1.65.2 lighthouse chrome-launcher
+          npx playwright install --with-deps chromium
+
+      - name: Playwright preflight
+        env:
+          TARGET_URL: ${{ steps.req.outputs.url }}
+        run: |
+          node <<'NODE'
+          const { chromium } = require('playwright');
+          (async () => {
+            const browser = await chromium.launch({headless:true});
+            const page = await browser.newPage({
+              userAgent: 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36'
+            });
+            const response = await page.goto(process.env.TARGET_URL, {waitUntil:'domcontentloaded', timeout:60000});
+            console.log('PLAYWRIGHT_STATUS=' + (response ? response.status() : 'NO_RESPONSE'));
+            console.log('FINAL_URL=' + page.url());
+            console.log('TITLE=' + await page.title());
+            await browser.close();
+          })().catch(e => { console.error(e); process.exit(1); });
+          NODE
+
+      - name: Run Lighthouse
+        env:
+          TARGET_URL: ${{ steps.req.outputs.url }}
+          RUNS: ${{ steps.req.outputs.runs }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p lighthouse-results
+          for i in $(seq 1 "$RUNS"); do
+            echo "===== LIGHTHOUSE RUN $i/$RUNS ====="
+            npx lighthouse "$TARGET_URL"               --output=json               --output-path="lighthouse-results/run-$i.json"               --only-categories=performance               --form-factor=mobile               --screenEmulation.mobile=true               --throttling-method=simulate               --chrome-flags="--headless --no-sandbox --disable-dev-shm-usage"               --quiet || true
+            if [ -s "lighthouse-results/run-$i.json" ]; then
+              node - "lighthouse-results/run-$i.json" "$i" <<'NODE'
+          const fs=require('fs');
+          const p=process.argv[2], i=process.argv[3];
+          const j=JSON.parse(fs.readFileSync(p,'utf8'));
+          const a=j.audits||{}, c=j.categories||{};
+          const out={
+            run:Number(i),
+            score:Math.round((c.performance?.score ?? 0)*100),
+            fcp:a['first-contentful-paint']?.numericValue ?? null,
+            lcp:a['largest-contentful-paint']?.numericValue ?? null,
+            tbt:a['total-blocking-time']?.numericValue ?? null,
+            cls:a['cumulative-layout-shift']?.numericValue ?? null,
+            si:a['speed-index']?.numericValue ?? null,
+            error:j.runtimeError?.code ?? null,
+            finalUrl:j.finalUrl ?? null
+          };
+          console.log('LH_RESULT='+JSON.stringify(out));
+          NODE
+            else
+              echo "LH_RESULT={\"run\":$i,\"error\":\"NO_REPORT\"}"
+            fi
+          done
+
+      - name: Summarize
+        if: always()
+        run: |
+          node <<'NODE'
+          const fs=require('fs'), path=require('path');
+          const dir='lighthouse-results';
+          const rows=[];
+          if(fs.existsSync(dir)) for(const f of fs.readdirSync(dir).filter(x=>x.endsWith('.json')).sort((a,b)=>parseInt(a.match(/\d+/)[0])-parseInt(b.match(/\d+/)[0]))){
+            const j=JSON.parse(fs.readFileSync(path.join(dir,f),'utf8')), a=j.audits||{}, c=j.categories||{};
+            rows.push({
+              run:parseInt(f.match(/\d+/)[0]),
+              score:Math.round((c.performance?.score??0)*100),
+              fcp:a['first-contentful-paint']?.numericValue??null,
+              lcp:a['largest-contentful-paint']?.numericValue??null,
+              tbt:a['total-blocking-time']?.numericValue??null,
+              cls:a['cumulative-layout-shift']?.numericValue??null,
+              si:a['speed-index']?.numericValue??null,
+              error:j.runtimeError?.code??null
+            });
+          }
+          const valid=rows.filter(r=>!r.error);
+          const avg=k=>valid.length?valid.reduce((s,r)=>s+(r[k]??0),0)/valid.length:null;
+          const med=k=>{const x=valid.map(r=>r[k]).filter(Number.isFinite).sort((a,b)=>a-b); if(!x.length)return null; const m=Math.floor(x.length/2); return x.length%2?x[m]:(x[m-1]+x[m])/2};
+          const summary={rows,valid:valid.length,average:{score:avg('score'),fcp:avg('fcp'),lcp:avg('lcp'),tbt:avg('tbt'),cls:avg('cls'),si:avg('si')},median:{score:med('score'),fcp:med('fcp'),lcp:med('lcp'),tbt:med('tbt'),cls:med('cls'),si:med('si')}};
+          fs.writeFileSync('lighthouse-summary.json',JSON.stringify(summary,null,2));
+          console.log('LH_SUMMARY='+JSON.stringify(summary));
+          NODE
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lighthouse-benchmark
+          path: |
+            lighthouse-results/
+            lighthouse-summary.json
+          retention-days: 3
+          if-no-files-found: warn
